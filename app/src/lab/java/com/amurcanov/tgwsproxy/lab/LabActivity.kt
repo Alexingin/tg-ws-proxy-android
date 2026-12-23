@@ -8,7 +8,6 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
-import android.telephony.TelephonyManager
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -59,6 +58,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import com.amurcanov.tgwsproxy.BuildConfig
+import com.amurcanov.tgwsproxy.NetworkKey
 import com.amurcanov.tgwsproxy.ui.AppSectionCard
 import com.amurcanov.tgwsproxy.ui.TgWsProxyTheme
 import com.sun.jna.Library
@@ -166,6 +166,7 @@ object LabNative {
 
 private val GROUPS = listOf(
     "telegram" to "Telegram",
+    "tls" to "Обход блокировки TLS (Cloudflare)",
     "miniapps" to "Мини-приложения",
     "dns" to "DNS",
     "udp" to "UDP / звонки",
@@ -205,7 +206,7 @@ private fun readNetInfo(context: Context): NetInfo {
     }
     val operator = if (kind == "Мобильная сеть") {
         runCatching {
-            (context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager).networkOperatorName
+            NetworkKey.dataTelephony(context).networkOperatorName
         }.getOrDefault("")
     } else ""
     val privateDns = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {

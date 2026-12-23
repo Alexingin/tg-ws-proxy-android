@@ -17,6 +17,7 @@ interface ProxyLibrary : Library {
     fun GetTrafficBytes(): Long
     fun SetCfH2Media(v: Int)
     fun SetCellularNetwork(v: Int)
+    fun SetNetworkKey(key: String)
     fun GetBadHandshakes(): Long
     fun GetGoodConnections(): Long
     fun SetPoolSize(size: Int)
@@ -57,6 +58,9 @@ object NativeProxy {
     fun setCfH2Media(enabled: Boolean) = ProxyLibrary.INSTANCE.SetCfH2Media(if (enabled) 1 else 0)
 
     fun setCellularNetwork(cellular: Boolean) = ProxyLibrary.INSTANCE.SetCellularNetwork(if (cellular) 1 else 0)
+
+    /** В какой сети телефон: движок помнит, что в ней работает. Вызывать до старта и сброса. */
+    fun setNetworkKey(key: String) = ProxyLibrary.INSTANCE.SetNetworkKey(key)
 
     fun badHandshakes(): Long = ProxyLibrary.INSTANCE.GetBadHandshakes()
 
