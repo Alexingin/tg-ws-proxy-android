@@ -17,10 +17,10 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 // ---------------------------------------------------------------------------
-// Fronting flag — proxy/pool.py::_WsPool.try_fronting_first (начинается true)
+// Fronting flag — proxy/pool.py::_WsPool.try_fronting_first (начинается false)
 // ---------------------------------------------------------------------------
 
-static TRY_FRONTING_FIRST: AtomicBool = AtomicBool::new(true);
+static TRY_FRONTING_FIRST: AtomicBool = AtomicBool::new(false);
 
 pub fn ws_pool_fronting_first() -> bool {
     TRY_FRONTING_FIRST.load(Ordering::Relaxed)
@@ -248,7 +248,8 @@ impl WsPool {
             state: state.clone(),
         };
         // Пул «спит» — не тратим батарею на соединения, которые никто не возьмёт.
-        if pool_is_idle() {
+        // Прямой путь в этой сети отключён — тоже незачем.
+        if pool_is_idle() || crate::netstate::direct_is_dead() {
             return;
         }
         let cur_len = state.queue.lock().await.len();
@@ -403,7 +404,7 @@ impl WsPool {
                 );
             }
 
-            let idle = pool_is_idle();
+            let idle = pool_is_idle() || crate::netstate::direct_is_dead();
             if idle && ready_count == 0 {
                 // Telegram давно не подключался и пул пуст — засыпаем.
                 // Разбудит следующий get() (schedule_refill -> refill -> rotation).
@@ -521,7 +522,7 @@ impl WsPool {
         self.slots.lock().await.clear();
         self.rotating.lock().await.clear();
         self.refill_failures.lock().await.clear();
-        set_ws_pool_fronting_first(true);
+        set_ws_pool_fronting_first(false);
     }
 }
 
@@ -874,6 +875,7 @@ impl CfWorkerPool {
                     .await
                 {
                     Ok(ws) => {
+                        crate::netstate::relay_ok();
                         self.try_secure_first.store(secure, Ordering::Relaxed);
                         return Some((ws, worker_domain));
                     }
@@ -1067,7 +1069,8 @@ impl ProxyPools {
         clear_cfproxy_429_cooldowns();
         clear_doh_cache();
         reset_tcp_backoff();
-        // Другая сеть — другой провайдер: TLS/HTTP выбираем заново.
+        // Другая сеть — другой провайдер: берём то, что о ней известно.
+        crate::netstate::activate();
         crate::cf_tls::reset();
         crate::cf_h2::CF_H2_POOL.reset();
         linfo!(
@@ -1488,6 +1491,7 @@ async fn note_connection_failure(pools: &ProxyPools) {
     }
     FAIL_STREAK.store(0, Ordering::Relaxed);
     lwarn!("{} connections in a row failed -> auto reset of routes", streak);
+    crate::netstate::forget_current();
     let map = DC_OPT.read().clone();
     pools.on_network_change(&map).await;
 }
@@ -2325,9 +2329,23 @@ async fn serve_core<R, W>(
     // порт ветки из _handle_client оригинала.
     let mut pooled_ws: Option<RawWebSocket> = None;
     let mut use_pooled_direct = false;
-    if !dc_configured || blacklisted || (ip_cooldown_active && is_any_cf_fallback) {
+    // Прямой путь в этой сети не работает — сразу Cloudflare, а не ожил ли он,
+    // изредка проверяем в фоне, не задерживая Telegram.
+    let direct_dead = is_any_cf_fallback && !is_test_dc && crate::netstate::direct_is_dead();
+    if direct_dead && dc_configured && crate::netstate::take_direct_probe() {
+        let (ip, doms) = (target.clone(), ws_domains(dc, is_media));
+        tokio::spawn(async move {
+            ldebug!("проверка в фоне: не ожил ли прямой путь через {}", ip);
+            if let Some(ws) = crate::ws::connect_one_ws(&ip, &doms).await {
+                ws.close().await;
+            }
+        });
+    }
+    if !dc_configured || blacklisted || direct_dead || (ip_cooldown_active && is_any_cf_fallback) {
         if !dc_configured {
             linfo!("[{}] DC{} not in config -> fallback", label, dc);
+        } else if direct_dead {
+            ldebug!("[{}] DC{}{} прямой путь отключён -> fallback", label, dc, m_tag);
         } else if blacklisted {
             linfo!("[{}] DC{}{} WS blacklisted -> fallback", label, dc, m_tag);
         } else {
@@ -2413,6 +2431,7 @@ async fn serve_core<R, W>(
             linfo!("[{}] DC{}{} -> {}", label, dc, m_tag, url);
             match ws_connect_full_opts(&target, domain, ws_path, ws_timeout, None, None).await {
                 Ok(ws) => {
+                    crate::netstate::direct_ok();
                     all_redirects = false;
                     ws_opt = Some(ws);
                     break;
@@ -2441,6 +2460,7 @@ async fn serve_core<R, W>(
                     continue;
                 }
                 Err(WsError::Timeout) => {
+                    crate::netstate::direct_failed();
                     STATS.ws_errors.fetch_add(1, Ordering::Relaxed);
                     ws_timed_out = true;
                     lwarn!(
@@ -2450,6 +2470,9 @@ async fn serve_core<R, W>(
                     break;
                 }
                 Err(exc) => {
+                    if matches!(exc, WsError::Io(_)) {
+                        crate::netstate::direct_failed();
+                    }
                     STATS.ws_errors.fetch_add(1, Ordering::Relaxed);
                     all_redirects = false;
                     lwarn!(
@@ -2683,6 +2706,7 @@ pub async fn run_proxy(
 
     start_cfproxy_refresh();
     reset_tcp_backoff();
+    crate::netstate::activate();
     crate::cf_tls::reset();
     // Первые WS_POOL_IDLE_AFTER секунд после старта пул прогрет и пополняется.
     mark_client_activity();

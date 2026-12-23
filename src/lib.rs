@@ -5,6 +5,7 @@ pub mod config;
 pub mod crypto;
 pub mod faketls;
 pub mod lab;
+pub mod netstate;
 pub mod proxy;
 pub mod ws;
 pub mod balancer;
@@ -216,7 +217,7 @@ pub extern "C" fn StopProxy() -> c_int {
     DC_FAIL_UNTIL.write().clear();
     IP_FAIL_UNTIL.write().clear();
     cfproxy::clear_cfproxy_429_cooldowns();
-    proxy::set_ws_pool_fronting_first(true);
+    proxy::set_ws_pool_fronting_first(false);
     proxy::reset_tcp_backoff();
     cf_tls::reset();
     cf_h2::CF_H2_POOL.reset();
@@ -259,6 +260,16 @@ pub extern "C" fn SetCfH2Media(v: c_int) {
 #[unsafe(no_mangle)]
 pub extern "C" fn SetCellularNetwork(v: c_int) {
     cf_h2::ON_CELLULAR.store(v != 0, Ordering::Relaxed);
+}
+
+/// Android сообщает, в какой сети телефон (оператор или отпечаток Wi-Fi).
+/// Вызывать до StartProxy и до ResetNetworkState.
+///
+/// # Safety
+/// `c_key` — валидная C-строка или null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn SetNetworkKey(c_key: *const c_char) {
+    netstate::set_network(&cstr_to_string(c_key));
 }
 
 /// Сколько секунд не было новых подключений Telegram (-1, если прокси не запущен).

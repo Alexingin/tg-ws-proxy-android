@@ -32,7 +32,9 @@ static PLAIN_OK: AtomicU64 = AtomicU64::new(0);
 pub fn reset() {
     TIMEOUT_UNTIL.lock().clear();
     TLS_OK.store(0, Ordering::Relaxed);
-    PLAIN_OK.store(0, Ordering::Relaxed);
+    // В этой сети TLS раньше не работал — начинаем сразу с HTTP:80.
+    let plain = crate::netstate::prefers_plain();
+    PLAIN_OK.store(plain as u64, Ordering::Relaxed);
 }
 
 pub fn secure_allowed() -> bool {
@@ -132,6 +134,7 @@ impl Attempt {
     pub fn succeeded(mut self) {
         TIMEOUT_UNTIL.lock().remove(&self.key);
         record_success(self.key.1);
+        crate::netstate::cf_ok(self.key.1);
         self.done = true;
     }
 

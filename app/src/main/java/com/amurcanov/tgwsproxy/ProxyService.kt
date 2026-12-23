@@ -40,6 +40,7 @@ class ProxyService : Service() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var screenReceiver: BroadcastReceiver? = null
     @Volatile private var currentNetwork: Network? = null
+    @Volatile private var networkWasLost = false
     @Volatile private var screenOffAtMs: Long = 0L
     private var lastTrafficBytes: Long = -1L
     private var lastTrafficAtMs: Long = 0L
@@ -244,6 +245,7 @@ class ProxyService : Service() {
                 NativeProxy.setCfProxyConfig(cfEnabled, cfPriority, cfDomain)
                 NativeProxy.setCfH2Media(lastCfH2Media)
                 NativeProxy.setCellularNetwork(isOnCellular())
+                NativeProxy.setNetworkKey(NetworkKey.current(this@ProxyService))
                 // Подробные (debug) логи движка — только если включены в фильтре логов:
                 // каждая строка уходит в logcat и стоит CPU.
                 val result = NativeProxy.startProxy(bindIp, port, ips, secretKey, if (lastVerbose) 1 else 0)
@@ -748,6 +750,7 @@ class ProxyService : Service() {
             delay(NETWORK_RESET_DEBOUNCE_MS.milliseconds)
             if (!_isRunning.value || stopInProgress) return@launch
             try {
+                NativeProxy.setNetworkKey(NetworkKey.current(this@ProxyService))
                 val r = NativeProxy.resetNetworkState()
                 Log.i(TAG, "Network state reset ($reason) -> $r")
             } catch (e: Throwable) {
@@ -765,7 +768,11 @@ class ProxyService : Service() {
                 // Первый вызов сразу после регистрации — это текущая сеть, не смена.
                 if (prev != null && prev != network) {
                     scheduleNetworkReset("network switched")
+                } else if (prev == null && networkWasLost) {
+                    // Сеть вернулась (возможно, другая) — подхватить, что о ней известно.
+                    scheduleNetworkReset("network restored")
                 }
+                networkWasLost = false
             }
 
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
@@ -780,8 +787,7 @@ class ProxyService : Service() {
             override fun onLost(network: Network) {
                 if (network == currentNetwork) {
                     currentNetwork = null
-                    // Сеть пропала: при появлении новой onAvailable увидит prev == null,
-                    // поэтому сбрасываем здесь (сработает после антидребезга).
+                    networkWasLost = true
                     scheduleNetworkReset("network lost")
                 }
             }
