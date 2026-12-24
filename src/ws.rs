@@ -9,7 +9,7 @@ use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
@@ -201,8 +201,6 @@ pub struct RawWebSocket {
     /// Дескриптор TCP-сокета (живёт столько же, сколько сам RawWebSocket).
     /// Нужен, чтобы без чтения потока понять, не закрыл ли сервер соединение.
     raw_fd: i32,
-    /// Сколько байт пришло в ответах pong (для проверки потока в лаборатории).
-    pub pong_bytes: AtomicUsize,
 }
 
 impl RawWebSocket {
@@ -292,15 +290,6 @@ impl RawWebSocket {
         self.write_frame(&frame, WS_CONTROL_TIMEOUT).await
     }
 
-    /// Ping с данными: сервер обязан вернуть их в pong (RFC 6455).
-    pub async fn send_ping_payload(&self, payload: &[u8]) -> Result<(), WsError> {
-        if self.is_closed() {
-            return Err(WsError::Other("WebSocket closed".to_string()));
-        }
-        let frame = build_frame(OP_PING, payload, true);
-        self.write_frame(&frame, WS_CONTROL_TIMEOUT).await
-    }
-
     async fn write_frame(&self, frame: &[u8], timeout: Duration) -> Result<(), WsError> {
         let mut writer = self.writer.lock().await;
         let res = if timeout > Duration::ZERO {
@@ -358,10 +347,7 @@ impl RawWebSocket {
                     let _ = self.write_frame(&pong, WS_CONTROL_TIMEOUT).await;
                     continue;
                 }
-                OP_PONG => {
-                    self.pong_bytes.fetch_add(payload.len(), Ordering::Relaxed);
-                    continue;
-                }
+                OP_PONG => continue,
                 OP_CONT | OP_TEXT | OP_BINARY => {
                     let mut frag = self.frag.lock().await;
                     if fin && frag.is_empty() {
@@ -441,10 +427,7 @@ impl RawWebSocket {
                     let _ = self.write_frame(&pong, WS_CONTROL_TIMEOUT).await;
                     continue;
                 }
-                OP_PONG => {
-                    self.pong_bytes.fetch_add(payload.len(), Ordering::Relaxed);
-                    continue;
-                }
+                OP_PONG => continue,
                 OP_CONT | OP_TEXT | OP_BINARY => {
                     let mut frag = self.frag.lock().await;
                     if fin && frag.is_empty() {
@@ -708,7 +691,6 @@ async fn handshake_tls(
             closed: AtomicBool::new(false),
             secure: true,
             raw_fd: -1,
-            pong_bytes: AtomicUsize::new(0),
         });
     }
     let location = headers.get("location").cloned().unwrap_or_default();
@@ -750,7 +732,6 @@ async fn handshake_plain(
             closed: AtomicBool::new(false),
             secure: false,
             raw_fd: -1,
-            pong_bytes: AtomicUsize::new(0),
         });
     }
     let location = headers.get("location").cloned().unwrap_or_default();
@@ -921,18 +902,6 @@ pub async fn ws_connect_once_full(
             ws.raw_fd = raw_fd;
             ws
         })
-}
-
-/// WebSocket поверх готового TCP без TLS (тесты лаборатории).
-#[cfg(test)]
-pub async fn ws_over_plain(
-    tcp: TcpStream,
-    domain: &str,
-    path: &str,
-    timeout: Duration,
-) -> Result<RawWebSocket, WsError> {
-    let (rd, wr) = tokio::io::split(tcp);
-    handshake_plain(rd, wr, domain, path, timeout).await
 }
 
 // wsConnect: пытается ip, при необходимости резолвит DoH

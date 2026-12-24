@@ -166,10 +166,15 @@ object LabNative {
 
 private val GROUPS = listOf(
     "telegram" to "Telegram",
+    "server" to "Свой сервер",
+    "scan" to "Адреса Telegram",
+    "domains" to "Все прокси-домены",
+    "flow" to "Обрыв после 16 КБ",
     "tls" to "Обход блокировки TLS (Cloudflare)",
     "miniapps" to "Мини-приложения",
     "dns" to "DNS",
     "udp" to "UDP / звонки",
+    "hosting" to "Площадки для пересылки",
 )
 
 class LabActivity : ComponentActivity() {
@@ -258,6 +263,7 @@ private fun LabScreen(keepScreenOn: (Boolean) -> Unit) {
     val prefs = remember { context.getSharedPreferences("lab", Context.MODE_PRIVATE) }
     var workers by remember { mutableStateOf(prefs.getString("workers", "") ?: "") }
     var cfDomain by remember { mutableStateOf(prefs.getString("cf_domain", "") ?: "") }
+    var servers by remember { mutableStateOf(prefs.getString("servers", "") ?: "") }
     var snapshot by remember { mutableStateOf(LabSnapshot()) }
     var net by remember { mutableStateOf(readNetInfo(context)) }
     var polling by remember { mutableStateOf(false) }
@@ -279,7 +285,8 @@ private fun LabScreen(keepScreenOn: (Boolean) -> Unit) {
     }
 
     fun start() {
-        prefs.edit().putString("workers", workers.trim()).putString("cf_domain", cfDomain.trim()).apply()
+        prefs.edit().putString("workers", workers.trim()).putString("cf_domain", cfDomain.trim())
+            .putString("servers", servers.trim()).apply()
         net = readNetInfo(context)
         val meta = JSONObject()
             .put("network", net.title())
@@ -291,6 +298,7 @@ private fun LabScreen(keepScreenOn: (Boolean) -> Unit) {
         val cfg = JSONObject()
             .put("worker_domains", workers.trim())
             .put("cf_domain", cfDomain.trim())
+            .put("servers", servers.trim())
             .put("cache_dir", context.cacheDir.absolutePath)
             .put("meta", meta)
         val r = runCatching { LabNative.start(cfg) }.getOrElse { -2 }
@@ -354,8 +362,18 @@ private fun LabScreen(keepScreenOn: (Boolean) -> Unit) {
                     enabled = !snapshot.running,
                     singleLine = true,
                 )
+                OutlinedTextField(
+                    value = servers,
+                    onValueChange = { servers = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Свой сервер (необязательно)") },
+                    placeholder = { Text("1.2.3.4:22 или домен") },
+                    enabled = !snapshot.running,
+                    singleLine = true,
+                )
                 Text(
-                    "Без worker проверка мини-приложений будет только напрямую. В отчёте домены сокращаются.",
+                    "Без worker мини-приложения проверяются только напрямую. Домены в отчёте сокращаются, адрес сервера не пишется. "
+                        + "Полная проверка идёт 2–3 минуты, не сворачивай приложение.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

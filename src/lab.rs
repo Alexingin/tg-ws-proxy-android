@@ -4,11 +4,7 @@
 //!  - маршруты до Telegram: прямой TCP, прямой WebSocket (обычный и с
 //!    подменой SNI), прокси-домены Cloudflare по TLS и по HTTP, CF worker.
 //!    Проверка настоящая: шлём MTProto-запрос req_pq_multi и ждём resPQ.
-//!    На WebSocket-маршрутах ещё и «поток»: ~28 КБ ping-кадров, которые сервер
-//!    возвращает в pong, — чтобы поймать обрыв после 16 КБ. (Повторять
-//!    req_pq_multi нельзя: Telegram отвечает на 2–3 запроса и замолкает.)
-//!  - обход блокировки TLS к Cloudflare: SNI базового домена и разбиение
-//!    ClientHello на две TLS-записи;
+//!  - расширенный поиск путей — см. lab_ext.rs;
 //!  - мини-приложения: telegram.org, t.me и типичные хостинги — напрямую и
 //!    через CF worker (worker открывает TCP к любому хосту на порт 443,
 //!    TLS остаётся сквозным);
@@ -20,6 +16,7 @@
 
 use crate::config::*;
 use crate::crypto::{new_aes_ctr, TrackedStream};
+use crate::lab_ext::*;
 use crate::ws::{ws_connect_full_opts, RawWebSocket, WsError};
 use byteorder::{ByteOrder, LittleEndian};
 use once_cell::sync::Lazy;
@@ -36,16 +33,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio_util::sync::CancellationToken;
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
-const PARALLEL: usize = 6;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
+const PARALLEL: usize = 8;
 const CONNECT_TIMEOUT: f64 = 6.0;
 const RTT_TIMEOUT: Duration = Duration::from_secs(6);
-const FLOW_PINGS: usize = 240;
-const FLOW_PING_SIZE: usize = 120;
-const FLOW_BATCH: usize = 24;
-const FLOW_IDLE: Duration = Duration::from_secs(5);
-/// Меньше этого — похоже на лимит самого сервера, а не на обрыв фильтром.
-const FLOW_CURTAIN_MIN: usize = 10 * 1024;
 const HTTP_IDLE: Duration = Duration::from_secs(8);
 const HTTP_MAX_BYTES: usize = 300 * 1024;
 const DIRECT_WS_IP: &str = "149.154.167.220";
@@ -67,6 +58,8 @@ pub struct LabConfig {
     pub worker_domains: String,
     /// Свой CF-домен (если есть) — проверяется первым.
     pub cf_domain: String,
+    /// Свой сервер: домен или адрес:порт, через запятую.
+    pub servers: String,
     pub cache_dir: String,
     /// Отдаётся обратно в отчёт как есть (сеть, оператор, версия).
     pub meta: serde_json::Value,
@@ -87,7 +80,7 @@ struct LabState {
 static STATE: Lazy<Mutex<LabState>> = Lazy::new(|| Mutex::new(LabState::default()));
 static CANCEL: Lazy<Mutex<Option<CancellationToken>>> = Lazy::new(|| Mutex::new(None));
 
-type Outcome = (bool, String);
+pub(crate) type Outcome = (bool, String);
 type ProbeFut = Pin<Box<dyn Future<Output = Outcome> + Send>>;
 
 struct Probe {
@@ -264,7 +257,7 @@ async fn run_lab(cfg: LabConfig, cancel: CancellationToken) {
             "telegram",
             format!("dc{dc}.tcp443"),
             format!("DC{dc} · прямой TCP {ip}:443 (MTProto)"),
-            async move { mtproto_probe(open_tcp(&ipc, 443), dc, false).await },
+            async move { mtproto_probe(open_tcp(&ipc, 443), dc).await },
         ));
         for port in [80u16, 5222] {
             let ipc = ip.clone();
@@ -272,7 +265,7 @@ async fn run_lab(cfg: LabConfig, cancel: CancellationToken) {
                 "telegram",
                 format!("dc{dc}.tcp{port}"),
                 format!("DC{dc} · прямой TCP {ip}:{port} (MTProto)"),
-                async move { mtproto_probe(open_tcp(&ipc, port), dc, false).await },
+                async move { mtproto_probe(open_tcp(&ipc, port), dc).await },
             ));
         }
         probes.push(probe(
@@ -281,7 +274,7 @@ async fn run_lab(cfg: LabConfig, cancel: CancellationToken) {
             format!("DC{dc} · прямой WebSocket kws{dc}.web.telegram.org"),
             async move {
                 let domain = format!("kws{dc}.web.telegram.org");
-                mtproto_probe(open_ws(DIRECT_WS_IP, &domain, WS_PATH, None, true), dc, true).await
+                mtproto_probe(open_ws(DIRECT_WS_IP, &domain, WS_PATH, None, true), dc).await
             },
         ));
         probes.push(probe(
@@ -290,18 +283,17 @@ async fn run_lab(cfg: LabConfig, cancel: CancellationToken) {
             format!("DC{dc} · прямой WebSocket с подменой SNI ({FRONTING_SNI})"),
             async move {
                 let domain = format!("kws{dc}.web.telegram.org");
-                mtproto_probe(open_ws(DIRECT_WS_IP, &domain, WS_PATH, Some(FRONTING_SNI), true), dc, false).await
+                mtproto_probe(open_ws(DIRECT_WS_IP, &domain, WS_PATH, Some(FRONTING_SNI), true), dc).await
             },
         ));
         for (i, base) in cf_domains.iter().take(3).enumerate() {
             for tls in [true, false] {
                 let domain = format!("kws{dc}.{base}");
-                let flow = i == 0;
                 probes.push(probe(
                     "telegram",
                     format!("dc{dc}.cf{i}.{}", mode_id(tls)),
                     format!("DC{dc} · Cloudflare {} ({})", mask_domain(base), mode_name(tls)),
-                    async move { mtproto_probe(open_cf(&domain, tls), dc, flow).await },
+                    async move { mtproto_probe(open_cf(&domain, tls), dc).await },
                 ));
             }
         }
@@ -315,29 +307,96 @@ async fn run_lab(cfg: LabConfig, cancel: CancellationToken) {
                     format!("DC{dc} · CF worker {} ({})", mask_domain(&w), mode_name(tls)),
                     async move {
                         let path = format!("/apiws?dst={}&dc={}", ipc, dc);
-                        mtproto_probe(open_ws(&w, &w, &path, None, tls), dc, true).await
+                        mtproto_probe(open_ws(&w, &w, &path, None, tls), dc).await
                     },
                 ));
             }
         }
     }
 
-    // --- Обход блокировки TLS к Cloudflare (идеи из форков) ---
+    // --- Обход блокировки TLS к Cloudflare ---
     for (i, base) in cf_domains.iter().take(2).enumerate() {
         let domain = format!("kws2.{base}");
-        for (id, name, sni, split) in [
-            ("sni_base", "SNI базового домена", base.clone(), false),
-            ("split", "разбиение ClientHello", domain.clone(), true),
-            ("sni_base_split", "SNI базового домена + разбиение", base.clone(), true),
-        ] {
+        for (trick, id, name) in Trick::ALL {
             let domain = domain.clone();
             probes.push(probe(
                 "tls",
                 format!("tls{i}.{id}"),
                 format!("Cloudflare {} — {name}", mask_domain(base)),
-                async move { tls_trick_probe(domain, sni, split).await },
+                async move { trick_probe(domain.clone(), domain, 443, trick).await },
             ));
         }
+    }
+    if let Some(base) = cf_domains.first().cloned() {
+        let domain = format!("kws2.{base}");
+        for (id, name, sni) in [
+            ("tls.own_sni", "обычное имя (для сравнения)", domain.clone()),
+            ("tls.foreign_sni", "чужое разрешённое имя (speed.cloudflare.com)", "speed.cloudflare.com".to_string()),
+            ("tls.base_sni", "имя базового домена", base.clone()),
+        ] {
+            let domain = domain.clone();
+            probes.push(probe(
+                "tls",
+                id,
+                format!("Cloudflare {} — {name}", mask_domain(&base)),
+                async move { trick_probe(domain, sni, 443, Trick::Plain).await },
+            ));
+        }
+        for (id, name, sni) in [
+            ("tls.name.workers", "Пропускают ли имена *.workers.dev", "test.workers.dev"),
+            ("tls.name.pages", "Пропускают ли имена *.pages.dev", "test.pages.dev"),
+            ("tls.name.tunnel", "Пропускают ли имена *.trycloudflare.com", "test.trycloudflare.com"),
+            ("tls.name.ech", "Пропускают ли скрытое имя (ECH)", "cloudflare-ech.com"),
+        ] {
+            probes.push(probe("tls", id, name, async move {
+                sni_probe("speed.cloudflare.com".into(), sni).await
+            }));
+        }
+        for tls in [true, false] {
+            let domain = domain.clone();
+            probes.push(probe(
+                "tls",
+                if tls { "tls.ports_tls" } else { "tls.ports_http" },
+                format!("Другие порты Cloudflare ({})", if tls { "TLS" } else { "HTTP" }),
+                async move { alt_ports_probe(domain, tls).await },
+            ));
+        }
+        probes.push(probe(
+            "flow",
+            "flow.http80",
+            "Поток через прокси-домен (HTTP:80)",
+            async move { file_flow(domain, 80).await },
+        ));
+    }
+    for w in workers.iter().take(1) {
+        let w = w.clone();
+        probes.push(probe("flow", "flow.worker80", "Поток через CF worker (HTTP:80)", async move {
+            file_flow(w, 80).await
+        }));
+    }
+
+    // --- Все прокси-домены, адреса Telegram, площадки, свой сервер ---
+    for (i, base) in cf_domains.iter().enumerate() {
+        let base = base.clone();
+        probes.push(probe("domains", format!("dom{i:02}"), mask_domain(&base), async move {
+            domain_probe(base).await
+        }));
+    }
+    for (id, name, v6, port) in [
+        ("scan.v4.443", "Адреса IPv4, порт 443", false, 443u16),
+        ("scan.v4.5222", "Адреса IPv4, порт 5222", false, 5222),
+        ("scan.v4.80", "Адреса IPv4, порт 80", false, 80),
+        ("scan.v6.443", "Адреса IPv6, порт 443", true, 443),
+    ] {
+        probes.push(probe("scan", id, name, async move { scan_probe(v6, port).await }));
+    }
+    for (name, host) in HOSTINGS {
+        probes.push(probe("hosting", format!("host.{host}"), *name, async move { hosting_probe(host).await }));
+    }
+    for (i, srv) in split_domains(&cfg.servers).into_iter().enumerate().take(4) {
+        probes.push(probe("server", format!("srv{i}"), format!("Свой сервер №{}", i + 1), async move {
+            server_probe(srv).await
+        }));
     }
 
     // --- Telegram: остальные DC — короче ---
@@ -348,7 +407,7 @@ async fn run_lab(cfg: LabConfig, cancel: CancellationToken) {
             format!("DC{dc} · прямой WebSocket kws{dc}.web.telegram.org"),
             async move {
                 let domain = format!("kws{dc}.web.telegram.org");
-                mtproto_probe(open_ws(DIRECT_WS_IP, &domain, WS_PATH, None, true), dc, false).await
+                mtproto_probe(open_ws(DIRECT_WS_IP, &domain, WS_PATH, None, true), dc).await
             },
         ));
         if let Some(base) = cf_domains.first() {
@@ -358,19 +417,26 @@ async fn run_lab(cfg: LabConfig, cancel: CancellationToken) {
                     "telegram",
                     format!("dc{dc}.cf0.{}", mode_id(tls)),
                     format!("DC{dc} · Cloudflare {} ({})", mask_domain(base), mode_name(tls)),
-                    async move { mtproto_probe(open_cf(&domain, tls), dc, false).await },
+                    async move { mtproto_probe(open_cf(&domain, tls), dc).await },
                 ));
             }
         }
     }
 
     // --- Мини-приложения ---
-    let hosts: [(&str, &str, &str, bool); 6] = [
+    let hosts: [(&str, &str, &str, bool); 13] = [
         ("telegram.org", "/js/telegram-web-app.js", "скрипт мини-приложений", true),
         ("t.me", "/", "t.me", true),
         ("web.telegram.org", "/k/", "веб-версия Telegram", true),
-        ("vercel.com", "/", "хостинг Vercel", true),
-        ("pages.github.com", "/", "GitHub Pages", true),
+        ("oauth.telegram.org", "/", "вход через Telegram", false),
+        ("core.telegram.org", "/", "core.telegram.org", false),
+        ("telegram.me", "/", "зеркало telegram.me", false),
+        ("telegram.dog", "/", "зеркало telegram.dog", false),
+        ("telesco.pe", "/", "telesco.pe", false),
+        ("telegra.ph", "/", "telegra.ph", false),
+        ("tg.dev", "/", "tg.dev", false),
+        ("fragment.com", "/", "fragment.com", false),
+        ("vercel.com", "/", "хостинг Vercel", false),
         ("speed.cloudflare.com", "/__down?bytes=100000", "Cloudflare, 100 КБ", false),
     ];
     for (host, path, label, via_worker) in hosts {
@@ -419,6 +485,9 @@ async fn run_lab(cfg: LabConfig, cancel: CancellationToken) {
     for (server, name) in [
         ("stun.l.google.com:19302", "STUN Google"),
         ("stun.cloudflare.com:3478", "STUN Cloudflare"),
+        ("stun.sipnet.ru:3478", "STUN Sipnet (Россия)"),
+        ("stun.nextcloud.com:443", "STUN Nextcloud, порт 443"),
+        ("global.stun.twilio.com:3478", "STUN Twilio"),
     ] {
         probes.push(probe(
             "udp",
@@ -427,12 +496,22 @@ async fn run_lab(cfg: LabConfig, cancel: CancellationToken) {
             async move { stun_probe(server).await },
         ));
     }
-    probes.push(probe(
-        "udp",
-        "stun.burst",
-        "Серия из 50 STUN-запросов",
-        async move { stun_burst(&["stun.cloudflare.com:3478", "stun.l.google.com:19302"], 50).await },
-    ));
+    const STUN: &str = "stun.cloudflare.com:3478";
+    probes.push(probe("udp", "udp.stun_series", "50 STUN-запросов с одного порта", async move {
+        stun_series(STUN, 50, 50, false).await
+    }));
+    probes.push(probe("udp", "udp.stun_hop", "50 STUN-запросов, новый порт каждые 4", async move {
+        stun_series(STUN, 50, 4, false).await
+    }));
+    probes.push(probe("udp", "udp.stun_junk", "50 STUN-запросов после мусорного пакета", async move {
+        stun_series(STUN, 50, 50, true).await
+    }));
+    probes.push(probe("udp", "udp.dns_series", "50 обычных UDP-запросов (DNS)", async move {
+        udp_dns_series("1.1.1.1:53", 50).await
+    }));
+    for (server, name) in [("cloudflare-quic.com:443", "QUIC Cloudflare"), ("www.google.com:443", "QUIC Google")] {
+        probes.push(probe("udp", format!("quic.{server}"), name, async move { quic_probe(server).await }));
+    }
 
     run_probes(probes, &cancel).await;
 }
@@ -507,7 +586,7 @@ async fn prepare_cf_domains(cfg: &LabConfig) -> Vec<String> {
 // Транспорт для MTProto-проверок
 // ---------------------------------------------------------------------------
 
-enum Pipe {
+pub(crate) enum Pipe {
     Tcp(TcpStream),
     Ws(RawWebSocket),
 }
@@ -553,9 +632,9 @@ impl Pipe {
     }
 }
 
-type PipeFut = Pin<Box<dyn Future<Output = Result<(Pipe, String), String>> + Send>>;
+pub(crate) type PipeFut = Pin<Box<dyn Future<Output = Result<(Pipe, String), String>> + Send>>;
 
-fn open_tcp(ip: &str, port: u16) -> PipeFut {
+pub(crate) fn open_tcp(ip: &str, port: u16) -> PipeFut {
     let addr = format!("{ip}:{port}");
     Box::pin(async move {
         match tokio::time::timeout(Duration::from_secs_f64(CONNECT_TIMEOUT), TcpStream::connect(&addr)).await {
@@ -569,7 +648,7 @@ fn open_tcp(ip: &str, port: u16) -> PipeFut {
     })
 }
 
-fn open_ws(dial: &str, domain: &str, path: &str, sni: Option<&'static str>, tls: bool) -> PipeFut {
+pub(crate) fn open_ws(dial: &str, domain: &str, path: &str, sni: Option<&'static str>, tls: bool) -> PipeFut {
     let (dial, domain, path) = (dial.to_string(), domain.to_string(), path.to_string());
     Box::pin(async move {
         match ws_connect_full_opts(&dial, &domain, &path, CONNECT_TIMEOUT, sni, Some(tls)).await {
@@ -579,7 +658,7 @@ fn open_ws(dial: &str, domain: &str, path: &str, sni: Option<&'static str>, tls:
     })
 }
 
-fn open_cf(domain: &str, tls: bool) -> PipeFut {
+pub(crate) fn open_cf(domain: &str, tls: bool) -> PipeFut {
     let domain = domain.to_string();
     Box::pin(async move {
         let (ws, ip, err) = crate::cfproxy::cf_connect_domain(&domain, WS_PATH, CONNECT_TIMEOUT, tls).await;
@@ -742,73 +821,7 @@ impl Mtp {
     }
 }
 
-/// Поток через ping/pong. Возвращает (получено байт, причина остановки).
-async fn ping_flow(ws: Arc<RawWebSocket>) -> (usize, Option<String>) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let reader = {
-        let ws = ws.clone();
-        tokio::spawn(async move {
-            // Pong-кадры recv_with_timeout считает сам и ждёт дальше.
-            loop {
-                match ws.recv_with_timeout(FLOW_IDLE).await {
-                    Ok(_) => continue,
-                    Err(WsError::Timeout) => return "тишина",
-                    Err(_) => return "соединение закрыто",
-                }
-            }
-        })
-    };
-    let total = FLOW_PINGS * FLOW_PING_SIZE;
-    let payload = [0x5au8; FLOW_PING_SIZE];
-    let mut sent = 0usize;
-    let mut why = None;
-    'send: while sent < FLOW_PINGS {
-        for _ in 0..FLOW_BATCH.min(FLOW_PINGS - sent) {
-            if let Err(e) = ws.send_ping_payload(&payload).await {
-                why = Some(format!("отправка оборвалась: {}", e.compact()));
-                break 'send;
-            }
-            sent += 1;
-        }
-        // Ждём, пока сервер вернёт всё, кроме последней порции.
-        while ws.pong_bytes.load(Relaxed) + FLOW_BATCH * FLOW_PING_SIZE < sent * FLOW_PING_SIZE {
-            if reader.is_finished() {
-                break 'send;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-    while why.is_none() && !reader.is_finished() && ws.pong_bytes.load(Relaxed) < total {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let got = ws.pong_bytes.load(Relaxed);
-    if got < total && why.is_none() {
-        why = Some(match reader.await {
-            Ok(r) => r.to_string(),
-            Err(_) => "сбой чтения".to_string(),
-        });
-    } else {
-        reader.abort();
-    }
-    (got, why)
-}
-
-/// (маршрут годен, текст для отчёта)
-fn describe_flow(got: usize, why: Option<String>, ms: u128) -> Outcome {
-    let kb = got as f64 / 1024.0;
-    let total_kb = (FLOW_PINGS * FLOW_PING_SIZE) as f64 / 1024.0;
-    match why {
-        None => (true, format!("; поток {kb:.1} КБ за {ms} мс — без обрыва")),
-        Some(_) if got == 0 => (true, "; поток не проверен: сервер не отвечает на ping".into()),
-        Some(w) if got < FLOW_CURTAIN_MIN => (
-            true,
-            format!("; поток: пришло {kb:.1} из {total_kb:.1} КБ ({w}) — слишком мало для вывода, возможно лимит сервера"),
-        ),
-        Some(w) => (false, format!("; ПОТОК ОБОРВАЛСЯ на {kb:.1} из {total_kb:.1} КБ ({w})")),
-    }
-}
-
-async fn mtproto_probe(open: PipeFut, dc: i32, flow: bool) -> Outcome {
+pub(crate) async fn mtproto_probe(open: PipeFut, dc: i32) -> Outcome {
     let t0 = Instant::now();
     let (mut pipe, note) = match open.await {
         Ok(v) => v,
@@ -853,163 +866,8 @@ async fn mtproto_probe(open: PipeFut, dc: i32, flow: bool) -> Outcome {
     if !note.is_empty() {
         detail.push_str(&format!(" ({note})"));
     }
-    let ws = match pipe {
-        Pipe::Ws(ws) if flow => Arc::new(ws),
-        other => {
-            other.close().await;
-            return (true, detail);
-        }
-    };
-    let flow_start = Instant::now();
-    let (got, why) = ping_flow(ws.clone()).await;
-    ws.close().await;
-    let (ok, text) = describe_flow(got, why, flow_start.elapsed().as_millis());
-    detail.push_str(&text);
-    (ok, detail)
-}
-
-// ---------------------------------------------------------------------------
-// Обход блокировки TLS к Cloudflare
-// ---------------------------------------------------------------------------
-
-/// Режет первую TLS-запись (ClientHello) на две посередине имени сервера.
-struct SplitHello<S> {
-    inner: S,
-    host: Vec<u8>,
-    done: bool,
-    pending: Vec<u8>,
-    pos: usize,
-    report: usize,
-}
-
-impl<S> SplitHello<S> {
-    fn new(inner: S, host: &str) -> Self {
-        SplitHello { inner, host: host.as_bytes().to_vec(), done: false, pending: Vec::new(), pos: 0, report: 0 }
-    }
-}
-
-/// None — это не целая запись ClientHello или имя в ней не нашлось.
-fn split_hello_record(buf: &[u8], host: &[u8]) -> Option<Vec<u8>> {
-    if buf.len() < 6 || buf[0] != 0x16 || host.len() < 2 {
-        return None;
-    }
-    let len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-    if buf.len() < 5 + len {
-        return None;
-    }
-    let body = &buf[5..5 + len];
-    let at = body.windows(host.len()).position(|w| w == host)? + host.len() / 2;
-    let mut out = Vec::with_capacity(buf.len() + 5);
-    for part in [&body[..at], &body[at..]] {
-        out.extend_from_slice(&buf[..3]);
-        out.extend_from_slice(&(part.len() as u16).to_be_bytes());
-        out.extend_from_slice(part);
-    }
-    out.extend_from_slice(&buf[5 + len..]);
-    Some(out)
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for SplitHello<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for SplitHello<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        let me = &mut *self;
-        if !me.done && me.pending.is_empty() {
-            match split_hello_record(buf, &me.host) {
-                Some(v) => {
-                    me.pending = v;
-                    me.report = buf.len();
-                }
-                None => me.done = true,
-            }
-        }
-        if me.done {
-            return Pin::new(&mut me.inner).poll_write(cx, buf);
-        }
-        while me.pos < me.pending.len() {
-            match Pin::new(&mut me.inner).poll_write(cx, &me.pending[me.pos..]) {
-                std::task::Poll::Ready(Ok(0)) => {
-                    return std::task::Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()))
-                }
-                std::task::Poll::Ready(Ok(n)) => me.pos += n,
-                std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
-                std::task::Poll::Pending => return std::task::Poll::Pending,
-            }
-        }
-        me.done = true;
-        std::task::Poll::Ready(Ok(me.report))
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-/// TLS к Cloudflare с заданным SNI (и разбиением) → запрос WebSocket.
-/// Успех — ответ 101: значит, TLS дошёл и маршрут до Telegram открыт.
-async fn tls_trick_probe(domain: String, sni: String, split: bool) -> Outcome {
-    let t0 = Instant::now();
-    let tcp = match tokio::time::timeout(
-        Duration::from_secs_f64(CONNECT_TIMEOUT),
-        TcpStream::connect((domain.as_str(), 443)),
-    )
-    .await
-    {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => return (false, format!("TCP: {e}")),
-        Err(_) => return (false, "TCP: таймаут подключения".into()),
-    };
-    let _ = tcp.set_nodelay(true);
-    let tcp_ms = t0.elapsed().as_millis();
-    let name = match rustls_pki_types::ServerName::try_from(sni.clone()) {
-        Ok(n) => n,
-        Err(_) => return (false, "неверное имя".into()),
-    };
-    // Без разбиения имя-пустышка не найдётся в ClientHello — запись уйдёт целой.
-    let stream = SplitHello::new(tcp, if split { &sni } else { "" });
-    let connector = tokio_rustls::TlsConnector::from(crate::ws::tls_client_config());
-    let mut tls = match tokio::time::timeout(Duration::from_secs(8), connector.connect(name, stream)).await {
-        Ok(Ok(t)) => t,
-        Ok(Err(e)) => return (false, format!("TCP {tcp_ms} мс; TLS: {e}")),
-        Err(_) => return (false, format!("TCP {tcp_ms} мс; TLS: таймаут рукопожатия")),
-    };
-    let tls_ms = t0.elapsed().as_millis() - tcp_ms;
-    let req = format!(
-        "GET {WS_PATH} HTTP/1.1\r\nHost: {domain}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
-         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
-         Sec-WebSocket-Protocol: binary\r\n\r\n"
-    );
-    if let Err(e) = tls.write_all(req.as_bytes()).await {
-        return (false, format!("TLS {tls_ms} мс; запрос не ушёл: {e}"));
-    }
-    let mut buf = [0u8; 512];
-    match tokio::time::timeout(Duration::from_secs(6), tls.read(&mut buf)).await {
-        Ok(Ok(n)) if n > 0 => {
-            let head = String::from_utf8_lossy(&buf[..n]);
-            let code = head.split_whitespace().nth(1).unwrap_or("?").to_string();
-            (
-                code == "101",
-                format!("TCP {tcp_ms} мс, TLS {tls_ms} мс; ответ HTTP {code}"),
-            )
-        }
-        Ok(Ok(_)) => (false, format!("TLS {tls_ms} мс; соединение закрыто без ответа")),
-        Ok(Err(e)) => (false, format!("TLS {tls_ms} мс; ответа нет: {e}")),
-        Err(_) => (false, format!("TLS {tls_ms} мс; ответа нет 6 с")),
-    }
+    pipe.close().await;
+    (true, detail)
 }
 
 // ---------------------------------------------------------------------------
@@ -1086,7 +944,7 @@ fn ws_duplex(ws: RawWebSocket) -> (tokio::io::DuplexStream, Arc<RawWebSocket>) {
     (ours, ws)
 }
 
-async fn https_get<S>(stream: S, host: &str, path: &str) -> Outcome
+pub(crate) async fn https_get<S>(stream: S, host: &str, path: &str) -> Outcome
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
@@ -1229,7 +1087,7 @@ async fn dns_compare(host: &'static str) -> Outcome {
     (sys_ok || !doh.is_empty(), detail)
 }
 
-fn dns_query(host: &str, id: u16) -> Vec<u8> {
+pub(crate) fn dns_query(host: &str, id: u16) -> Vec<u8> {
     let mut q = Vec::with_capacity(32);
     q.extend_from_slice(&id.to_be_bytes());
     q.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
@@ -1317,7 +1175,7 @@ async fn udp_dns_probe(server: &'static str, host: &'static str) -> Outcome {
 
 const STUN_MAGIC: u32 = 0x2112A442;
 
-fn stun_request() -> ([u8; 20], [u8; 12]) {
+pub(crate) fn stun_request() -> ([u8; 20], [u8; 12]) {
     let mut req = [0u8; 20];
     req[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
     req[4..8].copy_from_slice(&STUN_MAGIC.to_be_bytes());
@@ -1349,15 +1207,24 @@ fn stun_mapped(resp: &[u8]) -> Option<String> {
                 port
             ));
         }
+        if typ == 0x0020 && len >= 20 && v[1] == 2 {
+            let port = u16::from_be_bytes([v[2], v[3]]) ^ (STUN_MAGIC >> 16) as u16;
+            let mut ip = [0u8; 16];
+            for (k, b) in ip.iter_mut().enumerate() {
+                // Маска — magic cookie и номер запроса подряд.
+                *b = v[4 + k] ^ resp[4 + k];
+            }
+            return Some(format!("[{}]:{port}", std::net::Ipv6Addr::from(ip)));
+        }
         i += 4 + ((len + 3) & !3);
     }
-    Some("адрес не указан".into())
+    Some("не указан".into())
 }
 
 /// По одному адресу каждого семейства, IPv4 первым. Сокет открывается под
 /// семейство адреса: у МегаФона DNS первым отдаёт IPv6, и отправка из
 /// IPv4-сокета падала с os error 97.
-async fn udp_targets(server: &str) -> Vec<std::net::SocketAddr> {
+pub(crate) async fn udp_targets(server: &str) -> Vec<std::net::SocketAddr> {
     let all: Vec<std::net::SocketAddr> = match tokio::time::timeout(
         Duration::from_secs(5),
         tokio::net::lookup_host(server),
@@ -1372,7 +1239,7 @@ async fn udp_targets(server: &str) -> Vec<std::net::SocketAddr> {
     v4.into_iter().chain(v6).collect()
 }
 
-async fn udp_socket_for(target: &std::net::SocketAddr) -> std::io::Result<UdpSocket> {
+pub(crate) async fn udp_socket_for(target: &std::net::SocketAddr) -> std::io::Result<UdpSocket> {
     UdpSocket::bind(if target.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await
 }
 
@@ -1413,58 +1280,6 @@ async fn stun_probe(server: &'static str) -> Outcome {
         parts.push(format!("{}: {d}", if t.is_ipv4() { "IPv4" } else { "IPv6" }));
     }
     (ok, parts.join("; "))
-}
-
-/// Серия к первому серверу, который вообще отвечает (Google бывает закрыт).
-async fn stun_burst(servers: &[&'static str], count: usize) -> Outcome {
-    for server in servers {
-        for target in udp_targets(server).await {
-            if stun_once(target).await.0 {
-                let (ok, d) = stun_burst_to(target, count).await;
-                return (ok, format!("{server}: {d}"));
-            }
-        }
-    }
-    (false, "ни один STUN-сервер не ответил — серию проверить не на чем".into())
-}
-
-async fn stun_burst_to(target: std::net::SocketAddr, count: usize) -> Outcome {
-    let sock = match udp_socket_for(&target).await {
-        Ok(s) => Arc::new(s),
-        Err(e) => return (false, e.to_string()),
-    };
-    let tids: Arc<Mutex<std::collections::HashSet<[u8; 12]>>> = Arc::new(Mutex::new(Default::default()));
-    let reader = {
-        let (sock, tids) = (sock.clone(), tids.clone());
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; 1500];
-            while let Ok(Ok((n, _))) =
-                tokio::time::timeout(Duration::from_secs(3), sock.recv_from(&mut buf)).await
-            {
-                if n >= 20 {
-                    let mut tid = [0u8; 12];
-                    tid.copy_from_slice(&buf[8..20]);
-                    tids.lock().remove(&tid);
-                }
-            }
-        })
-    };
-    let mut order: Vec<[u8; 12]> = Vec::with_capacity(count);
-    for _ in 0..count {
-        let (req, tid) = stun_request();
-        tids.lock().insert(tid);
-        order.push(tid);
-        let _ = sock.send_to(&req, target).await;
-        tokio::time::sleep(Duration::from_millis(60)).await;
-    }
-    let _ = reader.await;
-    let left = tids.lock();
-    let n = count - left.len();
-    let detail = match order.iter().position(|t| left.contains(t)) {
-        None => format!("ответы на все {count}"),
-        Some(i) => format!("ответов {n} из {count}; первый потерянный — №{}", i + 1),
-    };
-    (n * 10 >= count * 8, detail)
 }
 
 // ---------------------------------------------------------------------------
@@ -1524,28 +1339,10 @@ fn summarize(results: &[ProbeResult]) -> Vec<String> {
     let (cfh, cfhn) = ratio(&cf_http);
     if cftn > 0 && cfhn > 0 {
         if cft > cfh {
-            out.push("→ Cloudflare: лучше TLS — прокси 1.3.1 выберет его сам.".into());
+            out.push("→ Cloudflare: лучше TLS — прокси выберет его сам.".into());
         } else if cfh > cft {
-            out.push("→ Cloudflare: TLS режут, работает HTTP:80 — прокси 1.3.1 переключится сам, H2 для медиа здесь не заработает.".into());
+            out.push("→ Cloudflare: TLS режут, работает HTTP:80 — прокси переключится сам, H2 для медиа здесь не заработает.".into());
         }
-    }
-
-    let tricks = find(&|r| r.group == "tls");
-    let worked: Vec<&str> = [
-        (".sni_base", "SNI базового домена"),
-        (".split", "разбиение ClientHello"),
-        (".sni_base_split", "SNI базового домена + разбиение"),
-    ]
-    .iter()
-    .filter(|(id, _)| tricks.iter().any(|r| r.ok && r.id.ends_with(id)))
-    .map(|(_, name)| *name)
-    .collect();
-    if !tricks.is_empty() && cftn > 0 && cft == 0 {
-        out.push(if worked.is_empty() {
-            "✗ Обойти блокировку TLS не удалось ни одним способом — остаётся HTTP:80.".into()
-        } else {
-            format!("→ TLS к Cloudflare оживает так: {}.", worked.join("; "))
-        });
     }
 
     let tg_direct = find(&|r| r.id == "telegram.org.direct");
@@ -1570,19 +1367,6 @@ fn summarize(results: &[ProbeResult]) -> Vec<String> {
         }
     }
 
-    let stun = find(&|r| r.group == "udp" && r.id != "stun.burst");
-    let (st_ok, st_n) = ratio(&stun);
-    if st_n > 0 {
-        if st_ok == 0 {
-            out.push("✗ Ни один STUN-сервер не ответил по UDP — звонкам, скорее всего, нужен туннель.".into());
-        } else if let Some(b) = find(&|r| r.id == "stun.burst").first() {
-            if !b.ok {
-                out.push(format!("~ UDP проходит, но серия с потерями: {}", b.detail));
-            } else {
-                out.push("✓ UDP (STUN) проходит.".into());
-            }
-        }
-    }
     let dns_diff = find(&|r| r.group == "dns" && r.detail.contains("различаются"));
     if !dns_diff.is_empty() {
         out.push(format!(
@@ -1590,133 +1374,13 @@ fn summarize(results: &[ProbeResult]) -> Vec<String> {
             dns_diff.len()
         ));
     }
+    out.extend(summarize_ext(results));
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn flow_verdicts_do_not_blame_the_filter_for_server_limits() {
-        assert!(describe_flow(FLOW_PINGS * FLOW_PING_SIZE, None, 100).0);
-        assert!(describe_flow(0, Some("тишина".into()), 5000).0);
-        let (ok, d) = describe_flow(240, Some("тишина".into()), 5000);
-        assert!(ok && !d.contains("ОБОРВАЛСЯ"));
-        let (ok, d) = describe_flow(16 * 1024, Some("тишина".into()), 5000);
-        assert!(!ok && d.contains("ОБОРВАЛСЯ"));
-    }
-
-    /// WebSocket-сервер, который возвращает pong, но замолкает после `limit` байт.
-    async fn pong_server(limit: usize) -> std::net::SocketAddr {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (s, _) = l.accept().await.unwrap();
-            let (mut rd, mut wr) = s.into_split();
-            let mut head = Vec::new();
-            let mut b = [0u8; 1];
-            while !head.ends_with(b"\r\n\r\n") {
-                rd.read_exact(&mut b).await.unwrap();
-                head.push(b[0]);
-            }
-            wr.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
-                .await
-                .unwrap();
-            let mut sent = 0;
-            loop {
-                let mut h = [0u8; 2];
-                if rd.read_exact(&mut h).await.is_err() {
-                    break;
-                }
-                let n = (h[1] & 0x7f) as usize;
-                let mut rest = vec![0u8; 4 + n];
-                if n > 125 || rd.read_exact(&mut rest).await.is_err() {
-                    break;
-                }
-                if h[0] & 0x0f != 9 || sent + n > limit {
-                    continue;
-                }
-                let mut f = vec![0x8a, n as u8];
-                f.extend((0..n).map(|i| rest[4 + i] ^ rest[i % 4]));
-                sent += n;
-                if wr.write_all(&f).await.is_err() {
-                    break;
-                }
-            }
-        });
-        addr
-    }
-
-    async fn flow_against(limit: usize) -> (usize, Option<String>) {
-        let addr = pong_server(limit).await;
-        let tcp = TcpStream::connect(addr).await.unwrap();
-        let ws = crate::ws::ws_over_plain(tcp, "localhost", WS_PATH, Duration::from_secs(3))
-            .await
-            .unwrap();
-        ping_flow(Arc::new(ws)).await
-    }
-
-    #[tokio::test]
-    async fn ping_flow_completes_and_detects_a_16kb_cut() {
-        let total = FLOW_PINGS * FLOW_PING_SIZE;
-        let (got, why) = flow_against(usize::MAX).await;
-        assert_eq!((got, why), (total, None));
-        let (got, why) = flow_against(16 * 1024).await;
-        assert!(got > FLOW_CURTAIN_MIN && got <= 16 * 1024);
-        assert!(!describe_flow(got, why, 1).0);
-    }
-
-    #[test]
-    fn hello_is_split_in_the_middle_of_the_name() {
-        let host = b"kws2.example.com";
-        let mut body = vec![1u8; 40];
-        body.extend_from_slice(host);
-        body.extend_from_slice(&[2u8; 30]);
-        let mut rec = vec![0x16, 3, 1];
-        rec.extend_from_slice(&(body.len() as u16).to_be_bytes());
-        rec.extend_from_slice(&body);
-        let out = split_hello_record(&rec, host).unwrap();
-        let l1 = u16::from_be_bytes([out[3], out[4]]) as usize;
-        assert_eq!(l1, 40 + host.len() / 2);
-        let second = &out[5 + l1..];
-        assert_eq!(&second[..3], &[0x16, 3, 1]);
-        let mut joined = out[5..5 + l1].to_vec();
-        joined.extend_from_slice(&second[5..]);
-        assert_eq!(joined, body);
-        assert!(split_hello_record(&rec, b"other.host").is_none());
-        assert!(split_hello_record(&rec, b"").is_none());
-    }
-
-    #[tokio::test]
-    async fn split_hello_still_completes_a_real_tls_handshake() {
-        let cert = rcgen::generate_simple_self_signed(vec!["kws2.example.com".to_string()]).unwrap();
-        let key = rustls_pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
-        let cfg = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.cert.der().clone()], key)
-            .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
-        let (a, b) = tokio::io::duplex(65536);
-        let server = tokio::spawn(async move {
-            let mut t = acceptor.accept(b).await.unwrap();
-            let mut buf = [0u8; 4];
-            t.read_exact(&mut buf).await.unwrap();
-            buf
-        });
-        let host = "kws2.example.com";
-        let mut t = tokio_rustls::TlsConnector::from(crate::ws::tls_client_config())
-            .connect(
-                rustls_pki_types::ServerName::try_from(host.to_string()).unwrap(),
-                SplitHello::new(a, host),
-            )
-            .await
-            .unwrap();
-        assert!(t.get_ref().0.report > 0, "ClientHello должен был разделиться");
-        t.write_all(b"ping").await.unwrap();
-        t.flush().await.unwrap();
-        assert_eq!(&server.await.unwrap(), b"ping");
-    }
 
     #[tokio::test]
     async fn stun_works_over_both_families() {
@@ -1734,7 +1398,6 @@ mod tests {
                 }
             });
             assert!(stun_once(addr).await.0, "{bind}");
-            assert!(stun_burst_to(addr, 5).await.0, "{bind}");
         }
     }
 
@@ -1851,25 +1514,28 @@ mod tests {
 }
 
 #[cfg(test)]
-mod live {
-    use super::*;
-
-    /// Живая проверка против настоящего Telegram: cargo test --lib live -- --ignored
-    #[tokio::test]
+mod dry {
+    /// Все проверки разом по живой сети: cargo test --lib dry_run -- --ignored --nocapture
+    #[test]
     #[ignore]
-    async fn live_mtproto_tcp() {
-        let (ok, d) = mtproto_probe(open_tcp("149.154.167.51", 443), 2, true).await;
-        println!("tcp443: ok={ok} {d}");
-        let (ok2, d2) = mtproto_probe(
-            open_ws(DIRECT_WS_IP, "kws2.web.telegram.org", WS_PATH, None, true),
-            2,
-            true,
-        )
-        .await;
-        println!("ws: ok={ok2} {d2}");
-        let (ok3, d3) = http_probe_direct("telegram.org", "/js/telegram-web-app.js").await;
-        println!("http: ok={ok3} {d3}");
-        let (ok4, d4) = stun_probe("stun.l.google.com:19302").await;
-        println!("stun: ok={ok4} {d4}");
+    fn dry_run() {
+        let c = std::ffi::CString::new(r#"{"worker_domains":"a.b.workers.dev","servers":"1.2.3.4:22,example.com","cache_dir":""}"#).unwrap();
+        assert_eq!(unsafe { super::LabStart(c.as_ptr()) }, 0);
+        let t = std::time::Instant::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let st = super::STATE.lock();
+            if !st.running {
+                println!("total={} done={} за {:?}", st.total, st.done, t.elapsed());
+                let mut ids: Vec<_> = st.results.iter().map(|r| r.id.clone()).collect();
+                ids.sort();
+                let n = ids.len();
+                ids.dedup();
+                println!("уникальных id {} из {}", ids.len(), n);
+                for l in &st.summary { println!("S {l}"); }
+                for r in &st.results { println!("{} {} {}", r.id, r.ok, r.detail); }
+                break;
+            }
+        }
     }
 }
