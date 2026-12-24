@@ -5,6 +5,7 @@ pub mod config;
 pub mod crypto;
 pub mod faketls;
 pub mod lab;
+pub mod lab_ext;
 pub mod netstate;
 pub mod proxy;
 pub mod ws;
